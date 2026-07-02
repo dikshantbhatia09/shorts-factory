@@ -142,22 +142,38 @@ def from_understanding(understanding: dict[str, Any], platform: str = "youtube_s
 
 
 def claude_text_generator(settings) -> Optional[GenerateFn]:
-    """A `generate_fn` backed by Claude (text). None when no key/SDK — caller then
-    uses the heuristic fallback."""
+    """A `generate_fn` backed by Claude (text). Prefers the Anthropic SDK when an
+    API key is set (pay-per-token); otherwise falls back to the `claude` Code CLI
+    (`claude -p …`), which runs on your Claude subscription with no per-token key.
+    None only when neither is available — caller then uses the heuristic template
+    fallback (topic-shaped filler, not real content)."""
     from ..brain import env as benv
-    if not benv.has_api_key():
-        return None
-    try:
-        import anthropic  # noqa: F401
-    except ImportError:
-        return None
     model = getattr(settings, "brain_model", "claude-opus-4-8")
 
-    def gen(prompt: str) -> str:
-        from anthropic import Anthropic
-        client = Anthropic()
-        resp = client.messages.create(model=model, max_tokens=1024,
-                                      messages=[{"role": "user", "content": prompt}])
-        return "".join(getattr(b, "text", "") for b in resp.content
-                       if getattr(b, "type", None) == "text")
-    return gen
+    if benv.has_api_key():
+        try:
+            import anthropic  # noqa: F401
+        except ImportError:
+            pass
+        else:
+            def gen(prompt: str) -> str:
+                from anthropic import Anthropic
+                client = Anthropic()
+                resp = client.messages.create(model=model, max_tokens=1024,
+                                              messages=[{"role": "user", "content": prompt}])
+                return "".join(getattr(b, "text", "") for b in resp.content
+                               if getattr(b, "type", None) == "text")
+            return gen
+
+    # No usable API key — drive the Claude Code CLI instead (subscription, $0/token).
+    import shutil
+    claude_bin = shutil.which("claude")
+    if claude_bin:
+        def gen_cli(prompt: str) -> str:
+            import subprocess
+            proc = subprocess.run([claude_bin, "-p", prompt],
+                                  capture_output=True, text=True, timeout=180)
+            return (proc.stdout or "").strip()
+        return gen_cli
+
+    return None
